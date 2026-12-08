@@ -116,11 +116,12 @@ def test_complete_import_persists_source_facts_and_attempt_state():
     assert repository.sync[1]["last_success_at"] == NOW
 
 
-def test_partial_round_failure_keeps_successful_round_and_records_failed_round_ids():
+@pytest.mark.parametrize("missing_round", [[], PlayHubClientError("round failed")])
+def test_partial_round_failure_keeps_successful_round_and_records_failed_round_ids(missing_round):
     repository = FakeRepository()
     client = FakeClient(
         standings={102: raw_standings()},
-        matches={101: [raw_match(500)], 102: PlayHubClientError("round failed")},
+        matches={101: [raw_match(500)], 102: missing_round},
     )
     result = service(
         client, repository, [UUID("00000000-0000-0000-0000-000000000002")]

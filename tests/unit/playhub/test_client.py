@@ -94,3 +94,9 @@ def test_pagination_loop_is_rejected():
     client = PlayHubClient(session=session, sleep=lambda _: None)
     with pytest.raises(PlayHubClientError, match="Pagination loop"):
         client.fetch_all_standings(99)
+
+
+def test_missing_results_is_a_protocol_error():
+    client = PlayHubClient(session=FakeSession([FakeResponse(payload={"total": 7})]))
+    with pytest.raises(PlayHubClientError, match="Invalid results list"):
+        client.fetch_all_discovered_events("2026-12-05", "2026-12-06")

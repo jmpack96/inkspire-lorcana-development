@@ -143,6 +143,9 @@ class PlayHubImportService:
             for round_record in match_rounds:
                 try:
                     raw_matches = self.client.fetch_all_round_matches(round_record.round_id)
+                    if not raw_matches:
+                        failed_round_ids.append(round_record.round_id)
+                        continue
                     parsed_matches = tuple(
                         parse_match(event_id, round_record.round_id, raw_match, observed_at=self._now())
                         for raw_match in raw_matches

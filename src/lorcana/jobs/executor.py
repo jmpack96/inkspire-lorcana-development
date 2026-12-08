@@ -140,7 +140,14 @@ class PlatformJobExecutor:
             cursor = start_day
             while cursor < end_exclusive:
                 chunk_end = min(cursor + timedelta(days=chunk_days), end_exclusive)
-                result = service.sync_range(cursor, chunk_end, force=force)
+                # A completed window may have been scanned weeks before its events ran.
+                # Reconcile the last week on rolling discovery jobs, including existing schedules.
+                refresh_recent = (
+                    "anchor_date" in payload
+                    and cursor <= anchor_day
+                    and chunk_end > anchor_day - timedelta(days=7)
+                )
+                result = service.sync_range(cursor, chunk_end, force=force or refresh_recent)
                 totals["windows"] += 1
                 totals["events_received"] += result.events_received
                 totals["unique_events"] += result.unique_events

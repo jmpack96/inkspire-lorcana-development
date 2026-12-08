@@ -61,6 +61,9 @@ def test_discover_window_supports_past_and_future_overlap(monkeypatch):
     assert result["start_date"] == "2026-08-15"
     assert result["end_date_exclusive"] == "2026-10-15"
 
+    assert [start for start, end, force in calls[:-1] if force] == [
+        date(2026, 9, 5), date(2026, 9, 12),
+    ]
     assert calls[-1] == ("closed",)
 
 def test_discover_window_chunks_range_and_aggregates(monkeypatch):

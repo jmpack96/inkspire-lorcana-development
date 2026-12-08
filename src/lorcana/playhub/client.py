@@ -156,7 +156,7 @@ class PlayHubClient:
                 raise PlayHubClientError(f"Pagination loop detected for {context} at page {page}")
             seen_pages.add(page)
             payload = fetch_page(page)
-            page_results = payload.get("results", [])
+            page_results = payload.get("results")
             if not isinstance(page_results, list) or not all(isinstance(row, dict) for row in page_results):
                 raise PlayHubClientError(f"Invalid results list for {context} page {page}")
             results.extend(page_results)
