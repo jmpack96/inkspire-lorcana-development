@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Mapping
 from uuid import UUID
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import delete, literal, or_, select, union_all, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 
@@ -113,7 +113,7 @@ class JobRepository:
         expired = connection.execute(
             select(jobs.c.job_id, jobs.c.lease_token, jobs.c.attempt_count)
             .where(
-                jobs.c.status == "running",
+                jobs.c.status == literal("running", literal_execute=True),
                 jobs.c.lease_expires_at <= now,
                 jobs.c.attempt_count >= jobs.c.max_attempts,
             )
@@ -160,19 +160,30 @@ class JobRepository:
         lease_expires_at: datetime,
     ):
         self.expire_exhausted_leases(connection, now=now)
-        claimable = or_(
-            and_(jobs.c.status == "queued", jobs.c.available_at <= now),
-            and_(
-                jobs.c.status == "running",
-                jobs.c.lease_expires_at <= now,
-                jobs.c.attempt_count < jobs.c.max_attempts,
-            ),
+        # Each branch can use its partial index even on a generic prepared
+        # plan. Lock at most one candidate per branch in the claim transaction.
+        # PostgreSQL disallows FOR UPDATE on UNION itself, so use subqueries.
+        def candidate(status, *conditions):
+            return (
+                select(jobs)
+                .where(jobs.c.status == literal(status, literal_execute=True), *conditions)
+                .order_by(jobs.c.priority.desc(), jobs.c.available_at, jobs.c.created_at, jobs.c.job_id)
+                .with_for_update(skip_locked=True)
+                .limit(1)
+                .subquery()
+            )
+
+        queued = candidate("queued", jobs.c.available_at <= now)
+        expired = candidate(
+            "running",
+            jobs.c.lease_expires_at <= now,
+            jobs.c.attempt_count < jobs.c.max_attempts,
         )
+        choices = union_all(select(queued), select(expired)).subquery()
         row = connection.execute(
-            select(jobs)
-            .where(claimable)
-            .order_by(jobs.c.priority.desc(), jobs.c.available_at, jobs.c.created_at, jobs.c.job_id)
-            .with_for_update(skip_locked=True)
+            select(choices)
+            .order_by(choices.c.priority.desc(), choices.c.available_at,
+                      choices.c.created_at, choices.c.job_id)
             .limit(1)
         ).mappings().one_or_none()
         if row is None:
