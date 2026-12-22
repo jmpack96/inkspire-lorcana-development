@@ -92,6 +92,16 @@ class JobQueue:
             )
         return EnqueuedJob(job_id=job_id, created=created)
 
+    def enqueue_event_imports(self, event_ids: tuple[int, ...], *, generation: str) -> int:
+        created = 0
+        for start in range(0, len(event_ids), 100):
+            entries = [(self.uuid_factory(), int(e)) for e in event_ids[start:start + 100]]
+            with self.transaction_factory() as connection:
+                created += self.repository.enqueue_import_batch(
+                    connection, entries=entries, generation=generation, now=self._now(),
+                )
+        return created
+
     def claim(self, worker_id: str) -> JobLease | None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")

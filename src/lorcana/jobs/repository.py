@@ -82,6 +82,28 @@ class JobRepository:
         return existing, False
 
 
+    def enqueue_import_batch(
+        self, connection: Connection, *, entries: list[tuple[UUID, int]],
+        generation: str, now: datetime,
+    ) -> int:
+        """Use both the active-import and generation uniqueness constraints."""
+        if not entries:
+            return 0
+        rows = [
+            dict(
+                job_id=job_id, kind="playhub.import_event", resource_key=str(event_id),
+                payload={"event_id": event_id},
+                idempotency_key=f"playhub.import_event:{event_id}:{generation}",
+                status="queued", priority=10, attempt_count=0, max_attempts=3,
+                available_at=now, created_at=now, updated_at=now,
+            )
+            for job_id, event_id in sorted(entries, key=lambda item: item[1])
+        ]
+        result = connection.execute(
+            insert(jobs).values(rows).on_conflict_do_nothing().returning(jobs.c.job_id)
+        )
+        return len(result.all())
+
     def prune_completed_before(
         self,
         connection: Connection,
@@ -233,6 +255,7 @@ class JobRepository:
         return {
             "job_id": row["job_id"],
             "kind": row["kind"],
+            "ready_seconds": max(0.0, (now - row["available_at"]).total_seconds()),
             "resource_key": row["resource_key"],
             "payload": dict(row["payload"]),
             "attempt_number": attempt_number,

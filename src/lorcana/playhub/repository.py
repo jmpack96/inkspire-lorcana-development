@@ -24,6 +24,7 @@ from lorcana.db.schema.playhub import (
 )
 from lorcana.playhub.status import event_is_in_progress_clause
 from lorcana.playhub.types import (
+    EventBundle,
     PlayHubEvent,
     PlayHubMatch,
     PlayHubPhase,
@@ -35,8 +36,36 @@ from lorcana.playhub.types import (
 
 
 class PlayHubRepository:
+    def write_discovery_batch(self, connection: Connection, bundles: tuple[EventBundle, ...]) -> None:
+        """Discovery already deduplicates event IDs. Collapse shared stores in source order."""
+        if not bundles:
+            return
+        stores: dict[str, dict] = {}
+        for bundle in bundles:
+            store = bundle.store
+            if store is None:
+                continue
+            # Equivalent to successive COALESCE updates, preserving first_seen.
+            row = stores.setdefault(store.store_id, vars(store).copy())
+            for field, value in vars(store).items():
+                if field != "first_seen" and (value is not None or field in ("name", "last_seen", "last_synced")):
+                    row[field] = value
+        if stores:
+            self._write_stores(connection, [stores[key] for key in sorted(stores)])
+        events = sorted((b.event for b in bundles), key=lambda e: e.event_id)
+        self._write_events(connection, [vars(event) for event in events])
+        states = [{"event_id": event.event_id, "state": "discovered"} for event in events]
+        connection.execute(
+            insert(playhub_event_sync_state).values(states).on_conflict_do_nothing(
+                index_elements=[playhub_event_sync_state.c.event_id]
+            )
+        )
+
     def upsert_store(self, connection: Connection, store: PlayHubStore) -> None:
-        statement = insert(playhub_stores).values(**store.__dict__)
+        self._write_stores(connection, [store.__dict__])
+
+    def _write_stores(self, connection: Connection, rows: list[dict]) -> None:
+        statement = insert(playhub_stores).values(rows)
         statement = statement.on_conflict_do_update(
             index_elements=[playhub_stores.c.store_id],
             set_={
@@ -56,7 +85,10 @@ class PlayHubRepository:
         connection.execute(statement)
 
     def upsert_event(self, connection: Connection, event: PlayHubEvent) -> None:
-        statement = insert(playhub_events).values(**event.__dict__)
+        self._write_events(connection, [event.__dict__])
+
+    def _write_events(self, connection: Connection, rows: list[dict]) -> None:
+        statement = insert(playhub_events).values(rows)
         optional_preserve = (
             "store_id", "start_datetime", "end_datetime", "timezone", "gameplay_format_id", "format",
             "event_format", "category", "display_status", "event_status", "lifecycle_status", "player_count",
@@ -381,6 +413,17 @@ class PlayHubRepository:
                         recently_active_or_ended,
                         or_(source_still_active, post_event_final_import_due),
                     ),
+                ),
+                # Throttle empty results only after a known end plus a full day.
+                # Keep the configured retry interval as a floor and never delay
+                # first imports, live events, partial imports or failed attempts.
+                or_(
+                    playhub_event_sync_state.c.state != "no_results",
+                    playhub_events.c.end_datetime.is_(None),
+                    playhub_events.c.end_datetime > now - timedelta(days=1),
+                    source_still_active,
+                    playhub_event_sync_state.c.last_attempt_at.is_(None),
+                    playhub_event_sync_state.c.last_attempt_at <= now - timedelta(hours=6),
                 ),
                 (
                     playhub_event_sync_state.c.last_attempt_at.is_(None)

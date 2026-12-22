@@ -101,11 +101,14 @@ class Worker:
         if lease is None:
             return False
         logger.info(
-            "Claimed job %s kind=%s attempt=%d/%d",
+            "Claimed job %s kind=%s attempt=%d/%d ready_seconds=%.1f claim_ms=%.0f%s",
             lease.job_id,
             lease.kind,
             lease.attempt_number,
             lease.max_attempts,
+            lease.ready_seconds,
+            (claimed - scheduled) * 1000,
+            f" event_id={lease.resource_key}" if lease.kind == "playhub.import_event" else "",
         )
         heartbeat_interval = max(10.0, self.queue.lease_seconds / 3)
         try:
@@ -116,6 +119,9 @@ class Worker:
                     f"Heartbeat failed for job {lease.job_id}: {heartbeat.error}"
                 )
             self.queue.succeed(lease, progress=progress)
+            if lease.kind == "playhub.import_sweep":
+                logger.info("Sweep candidates=%s created=%s", progress.get("candidate_events"),
+                            progress.get("import_jobs_created"))
             logger.info("Completed job %s kind=%s execution_ms=%.0f",
                         lease.job_id, lease.kind, (time.perf_counter() - claimed) * 1000)
         except JobLeaseLostError:

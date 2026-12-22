@@ -369,15 +369,15 @@ class PlayHubDiscoveryService:
                 for raw_event in selection.events
             )
 
+            # A failed window is replayable. Never mark it complete until all
+            # batches have committed. Release store locks between batches.
+            batch_size = 25
+            for offset in range(0, len(bundles), batch_size):
+                with self.transaction_factory() as connection:
+                    self.repository.write_discovery_batch(connection, bundles[offset:offset + batch_size])
+
             completed_at = self._now()
             with self.transaction_factory() as connection:
-                for bundle in bundles:
-                    if bundle.store is not None:
-                        self.repository.upsert_store(connection, bundle.store)
-                    self.repository.upsert_event(connection, bundle.event)
-                    self.repository.ensure_event_sync_state(
-                        connection, event_id=bundle.event.event_id
-                    )
                 self.repository.finish_discovery_run(
                     connection,
                     discovery_run_id=run_id,

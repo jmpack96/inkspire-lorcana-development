@@ -25,6 +25,7 @@ class JobLease:
     lease_owner: str
     lease_token: UUID
     lease_expires_at: datetime
+    ready_seconds: float = 0.0
 
 
 @dataclass(frozen=True)

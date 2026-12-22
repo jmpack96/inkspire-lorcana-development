@@ -27,7 +27,6 @@ from lorcana.jobs.kinds import (
     RATINGS_BUILD_PUBLISH,
     enqueue_duels_replay,
     enqueue_duels_sync,
-    enqueue_event_import,
 )
 from lorcana.jobs.service import JobQueue
 from lorcana.jobs.types import JobLease
@@ -185,14 +184,7 @@ class PlatformJobExecutor:
             )
         except ValueError as error:
             raise PermanentJobError(str(error)) from error
-        created = 0
-        for event_id in event_ids:
-            queued = enqueue_event_import(
-                self.queue,
-                event_id,
-                generation=f"sweep:{generation}",
-            )
-            created += int(queued.created)
+        created = self.queue.enqueue_event_imports(event_ids, generation=f"sweep:{generation}")
         return {
             "candidate_events": len(event_ids),
             "import_jobs_created": created,
