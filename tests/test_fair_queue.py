@@ -31,17 +31,18 @@ def test_every_eighth_success_uses_oldest_even_after_empty_poll(monkeypatch):
     assert [call.kwargs["oldest"] for call in pick.call_args_list] == [False]*7 + [True, True, False]
 
 
+@pytest.mark.parametrize("kind", ["ratings.build_publish", "maintenance.prune_jobs", "catalog.refresh_lorcast"])
 @pytest.mark.parametrize("admitted,busy", [(False, False), (True, True), (True, False)])
-def test_heavy_admission_falls_back_without_losing_attempts(monkeypatch, admitted, busy):
+def test_heavy_admission_falls_back_without_losing_attempts(monkeypatch, admitted, busy, kind):
     repo, conn = JobRepository(), Mock()
     conn.scalar.return_value = admitted
     monkeypatch.setattr(repo, "expire_exhausted_leases", Mock())
     monkeypatch.setattr(repo, "_heavy_running", Mock(return_value=busy))
-    pick = Mock(side_effect=[_row("ratings.build_publish"), _row("playhub.import_event")])
+    pick = Mock(side_effect=[_row(kind), _row("playhub.import_event")])
     monkeypatch.setattr(repo, "_pick", pick)
     result = _claim(repo, conn)
     if admitted and not busy:
-        assert result["kind"] == "ratings.build_publish"
+        assert result["kind"] == kind
         assert pick.call_count == 1
     else:
         assert result["kind"] == "playhub.import_event"

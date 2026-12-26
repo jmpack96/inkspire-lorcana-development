@@ -112,10 +112,9 @@ class PlayHubQueryService:
         end_at = now or datetime.now(timezone.utc)
         if end_at.tzinfo is None or end_at.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
-        # Match the old calendar-day behavior while using real timestamptz bounds.
+        # Measure elapsed time in UTC so a week is 168 hours even across DST.
         end_at = end_at.astimezone(timezone.utc)
-        start_day = end_at.date() - timedelta(days=days - 1)
-        start_at = datetime.combine(start_day, datetime.min.time(), tzinfo=timezone.utc)
+        start_at = end_at - timedelta(days=days)
         ids = tuple(dict.fromkeys(int(value) for value in player_ids))
         with self.connection_factory() as connection:
             rows = self.repository.recent_event_player_rows(

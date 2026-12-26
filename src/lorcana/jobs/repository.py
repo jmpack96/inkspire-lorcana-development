@@ -15,7 +15,8 @@ from lorcana.db.schema.jobs import active_playhub_import, job_attempts, jobs
 
 # Keep one slot for heavy scheduled work across the worker pool. The
 # transaction lock serializes admission only, not the execution of a job.
-_HEAVY = ("ratings.build_publish", "maintenance.prune_jobs")
+# Overdue catalog runs can fetch the same snapshot and race its unique key.
+_HEAVY = ("ratings.build_publish", "maintenance.prune_jobs", "catalog.refresh_lorcast")
 _ADMISSION_LOCK = 174380913
 _FIFO_INTERVAL = 8
 

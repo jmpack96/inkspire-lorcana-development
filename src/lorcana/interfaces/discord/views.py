@@ -425,9 +425,12 @@ def team_leaderboard_view(data: TeamLeaderboard) -> EmbedSpec:
     if not blocks:
         activity_fields = [activity]
 
+    heading = f"Team Events — Last {data.recent_event_days} Days"
+    if len(data.recent_events) > len(blocks):
+        heading += f" (newest {len(blocks)} of {len(data.recent_events)})"
     fields = tuple(
         EmbedField(
-            "Team Events — Last 7 Days" if i == 0 else "Team Events — Continued",
+            heading if i == 0 else "Team Events — Continued",
             value,
         )
         for i, value in enumerate(activity_fields)
