@@ -27,6 +27,10 @@ class PlayHubClientError(LorcanaError):
     """A Play Hub request or response could not be completed safely."""
 
 
+class PlayHubEventNotFound(PlayHubClientError):
+    """Only a 404 for the event page itself, never a round or standings endpoint."""
+
+
 class PlayHubClient:
     def __init__(
         self,
@@ -106,7 +110,14 @@ class PlayHubClient:
         return data
 
     def fetch_event_html(self, event_id: int) -> str:
-        response = self._get(f"{PLAYHUB_WEB_BASE}/events/{event_id}")
+        try:
+            response = self._get(f"{PLAYHUB_WEB_BASE}/events/{event_id}")
+        except PlayHubClientError as error:
+            cause = error.__cause__
+            if (isinstance(cause, requests.HTTPError) and cause.response is not None
+                    and cause.response.status_code == 404):
+                raise PlayHubEventNotFound(str(error)) from error
+            raise
         return response.text
 
     def fetch_event_discovery_page(self, start_date: str, end_date_exclusive: str, page: int) -> dict[str, Any]:

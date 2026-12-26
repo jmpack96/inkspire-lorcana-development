@@ -122,8 +122,18 @@ class Worker:
             if lease.kind == "playhub.import_sweep":
                 logger.info("Sweep candidates=%s created=%s", progress.get("candidate_events"),
                             progress.get("import_jobs_created"))
-            logger.info("Completed job %s kind=%s execution_ms=%.0f",
-                        lease.job_id, lease.kind, (time.perf_counter() - claimed) * 1000)
+            result = progress or {}
+            detail = ""
+            if lease.kind == "playhub.import_event":
+                detail = (f" event_id={lease.resource_key} outcome={result.get('status')}"
+                          f" matches={result.get('matches_found')}")
+            elif lease.kind == "ratings.build_publish":
+                detail = (f" outcome={result.get('status')} run_id={result.get('rating_run_id')}"
+                          f" covered_by={result.get('covered_by_job')}")
+            elif lease.kind == "maintenance.prune_jobs":
+                detail = f" deleted_jobs={result.get('deleted_jobs')}"
+            logger.info("Completed job %s kind=%s execution_ms=%.0f%s",
+                        lease.job_id, lease.kind, (time.perf_counter() - claimed) * 1000, detail)
         except JobLeaseLostError:
             logger.exception("Lease lost for job %s; refusing stale completion", lease.job_id)
         except PermanentJobError as error:

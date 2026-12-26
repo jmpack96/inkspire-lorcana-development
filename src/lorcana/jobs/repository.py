@@ -6,14 +6,24 @@ from datetime import datetime
 from typing import Any, Mapping
 from uuid import UUID
 
-from sqlalchemy import delete, literal, or_, select, union_all, update
+from sqlalchemy import delete, func, literal, or_, select, union_all, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 
 from lorcana.db.schema.jobs import active_playhub_import, job_attempts, jobs
 
 
+# Keep one slot for heavy scheduled work across the worker pool. The
+# transaction lock serializes admission only, not the execution of a job.
+_HEAVY = ("ratings.build_publish", "maintenance.prune_jobs")
+_ADMISSION_LOCK = 174380913
+_FIFO_INTERVAL = 8
+
+
 class JobRepository:
+    def __init__(self):
+        self._claim_turn = 0
+
     def enqueue(
         self,
         connection: Connection,
@@ -172,24 +182,29 @@ class JobRepository:
             )
         return len(expired)
 
-    def claim(
-        self,
-        connection: Connection,
-        *,
-        worker_id: str,
-        lease_token: UUID,
-        now: datetime,
-        lease_expires_at: datetime,
-    ):
-        self.expire_exhausted_leases(connection, now=now)
+    @staticmethod
+    def _heavy_running(connection, now):
+        return connection.scalar(select(select(jobs.c.job_id).where(
+            jobs.c.status == literal("running", literal_execute=True),
+            jobs.c.kind.in_(_HEAVY), jobs.c.lease_expires_at > now,
+        ).exists()))
+
+    @staticmethod
+    def _pick(connection, now, *, oldest, exclude_heavy=False):
         # Each branch can use its partial index even on a generic prepared
         # plan. Lock at most one candidate per branch in the claim transaction.
         # PostgreSQL disallows FOR UPDATE on UNION itself, so use subqueries.
+        def ordering(c):
+            chronological = (c.available_at, c.created_at, c.job_id)
+            return chronological if oldest else (c.priority.desc(), *chronological)
+
         def candidate(status, *conditions):
+            if exclude_heavy:
+                conditions = (*conditions, jobs.c.kind.not_in(_HEAVY))
             return (
                 select(jobs)
                 .where(jobs.c.status == literal(status, literal_execute=True), *conditions)
-                .order_by(jobs.c.priority.desc(), jobs.c.available_at, jobs.c.created_at, jobs.c.job_id)
+                .order_by(*ordering(jobs.c))
                 .with_for_update(skip_locked=True)
                 .limit(1)
                 .subquery()
@@ -202,12 +217,58 @@ class JobRepository:
             jobs.c.attempt_count < jobs.c.max_attempts,
         )
         choices = union_all(select(queued), select(expired)).subquery()
-        row = connection.execute(
+        return connection.execute(
             select(choices)
-            .order_by(choices.c.priority.desc(), choices.c.available_at,
-                      choices.c.created_at, choices.c.job_id)
+            .order_by(*ordering(choices.c))
             .limit(1)
         ).mappings().one_or_none()
+
+    @staticmethod
+    def covered_rating_build(connection: Connection, job_id: UUID) -> UUID | None:
+        """Only reuse an actual successful run started after this scheduled tick."""
+        current = jobs.alias("scheduled")
+        prior = jobs.alias("prior")
+        return connection.scalar(
+            select(prior.c.job_id)
+            .select_from(current.join(prior, prior.c.kind == current.c.kind).join(
+                job_attempts, job_attempts.c.job_id == prior.c.job_id
+            ))
+            .where(
+                current.c.job_id == job_id,
+                current.c.kind == "ratings.build_publish",
+                current.c.idempotency_key.like("schedule:%"),
+                prior.c.idempotency_key.like("schedule:%"),
+                func.split_part(prior.c.idempotency_key, ":", 2)
+                == func.split_part(current.c.idempotency_key, ":", 2),
+                prior.c.payload == current.c.payload,
+                prior.c.resource_key.is_not_distinct_from(current.c.resource_key),
+                prior.c.status == "succeeded",
+                prior.c.progress["rating_run_id"].astext.is_not(None),
+                job_attempts.c.status == "succeeded",
+                job_attempts.c.started_at >= current.c.created_at,
+                job_attempts.c.started_at >= current.c.available_at,
+            )
+            .order_by(job_attempts.c.started_at.desc()).limit(1)
+        )
+
+    def claim(
+        self,
+        connection: Connection,
+        *,
+        worker_id: str,
+        lease_token: UUID,
+        now: datetime,
+        lease_expires_at: datetime,
+    ):
+        self.expire_exhausted_leases(connection, now=now)
+        oldest = (self._claim_turn + 1) % _FIFO_INTERVAL == 0
+        row = self._pick(connection, now, oldest=oldest)
+        if row is not None and row["kind"] in _HEAVY:
+            # Use separate READ COMMITTED statements so an earlier admission
+            # is visible after acquiring the advisory lock. Never wait for it.
+            admitted = connection.scalar(select(func.pg_try_advisory_xact_lock(_ADMISSION_LOCK)))
+            if not admitted or self._heavy_running(connection, now):
+                row = self._pick(connection, now, oldest=oldest, exclude_heavy=True)
         if row is None:
             return None
 
@@ -227,6 +288,7 @@ class JobRepository:
                 )
             )
 
+        self._claim_turn = (self._claim_turn + 1) % _FIFO_INTERVAL
         attempt_number = int(row["attempt_count"]) + 1
         connection.execute(
             update(jobs)

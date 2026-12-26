@@ -31,7 +31,7 @@ from lorcana.jobs.kinds import (
 from lorcana.jobs.service import JobQueue
 from lorcana.jobs.types import JobLease
 from lorcana.notifications.live_events import LiveEventAlertService
-from lorcana.playhub.client import PlayHubClient
+from lorcana.playhub.client import PlayHubClient, PlayHubEventNotFound
 from lorcana.playhub.service import (
     PlayHubDiscoveryService,
     PlayHubImportService,
@@ -61,6 +61,10 @@ class PlatformJobExecutor:
         if lease.kind == PLAYHUB_IMPORT_SWEEP:
             return self._enqueue_due_imports(lease.payload)
         if lease.kind == RATINGS_BUILD_PUBLISH:
+            with self.engine.connect() as connection:
+                covered = self.queue.repository.covered_rating_build(connection, lease.job_id)
+            if covered is not None:
+                return {"status": "already_covered", "covered_by_job": str(covered)}
             return self._build_ratings(lease.payload)
         if lease.kind == DUELS_SYNC_CONNECTION:
             return self._sync_duels_connection(lease.payload)
@@ -199,6 +203,9 @@ class PlatformJobExecutor:
         client = PlayHubClient()
         try:
             result = PlayHubImportService.from_engine(self.engine, client=client).import_event(event_id)
+        except PlayHubEventNotFound as error:
+            # The sweep checks the recorded cooldown. Avoid three rapid attempts.
+            raise PermanentJobError(f"Event {event_id} returned HTTP 404; deferred to sweep") from error
         finally:
             client.close()
         return {

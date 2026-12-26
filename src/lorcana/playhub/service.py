@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from sqlalchemy.engine import Connection, Engine
 
 from lorcana.db.tx import transaction
-from lorcana.playhub.client import PlayHubClient, PlayHubClientError
+from lorcana.playhub.client import PlayHubClient, PlayHubClientError, PlayHubEventNotFound
 from lorcana.playhub.parser import (
     PlayHubParseError,
     extract_event_data,
@@ -95,7 +95,12 @@ class PlayHubImportService:
     def import_event(self, event_id: int, *, event_data: dict[str, Any] | None = None) -> PlayHubImportResult:
         observed_at = self._now()
         if event_data is None:
-            html = self.client.fetch_event_html(event_id)
+            try:
+                html = self.client.fetch_event_html(event_id)
+            except PlayHubEventNotFound:
+                with self.transaction_factory() as connection:
+                    self.repository.note_missing_page(connection, event_id, observed_at)
+                raise
             event_data = extract_event_data(html, event_id)
         bundle = parse_event_bundle(event_data, event_id, observed_at=observed_at)
 

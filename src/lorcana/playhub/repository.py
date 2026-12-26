@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import String, and_, cast, func, or_, select, update
+from sqlalchemy import String, and_, case, cast, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 
@@ -365,6 +365,21 @@ class PlayHubRepository:
         )
         connection.execute(statement)
 
+    def note_missing_page(self, connection: Connection, event_id: int, observed_at: datetime) -> None:
+        # Only update known events. A missing page must not remove a prior
+        # successful import from the ratings source or reset its sync state.
+        state = playhub_event_sync_state
+        connection.execute(
+            update(state).where(
+                state.c.event_id == event_id,
+                or_(state.c.last_attempt_at.is_(None), state.c.last_attempt_at < observed_at),
+            ).values(
+                last_attempt_at=observed_at,
+                last_error_category="event_page_404",
+                last_error_summary="Play Hub event page returned HTTP 404",
+            )
+        )
+
     def due_event_import_ids(
         self,
         connection: Connection,
@@ -387,6 +402,22 @@ class PlayHubRepository:
                 playhub_event_sync_state.c.last_attempt_at.is_(None),
                 playhub_event_sync_state.c.last_attempt_at < final_import_cutoff,
             ),
+        )
+        state = playhub_event_sync_state.c
+        missing = state.last_error_category == "event_page_404"
+        # For events with no end time, age from start. Never shorten the
+        # operator-configured minimum interval, even for a live event.
+        age_from = func.coalesce(playhub_events.c.end_datetime, playhub_events.c.start_datetime)
+        inactive = ~source_still_active
+        empty = state.state == "no_results"
+        retry_cutoff = case(
+            (and_(missing, age_from > now - timedelta(days=1)), now - timedelta(hours=2)),
+            (missing, now - timedelta(days=1)),
+            (and_(inactive, empty, age_from <= now - timedelta(days=3)), now - timedelta(days=1)),
+            (and_(inactive, empty, age_from <= now - timedelta(days=1)), now - timedelta(hours=6)),
+            (and_(inactive, state.state.in_(["partial", "failed"]),
+                  age_from <= now - timedelta(days=3)), now - timedelta(hours=6)),
+            else_=cast(retry_before, state.last_attempt_at.type),
         )
         rows = connection.execute(
             select(playhub_events.c.event_id)
@@ -411,23 +442,12 @@ class PlayHubRepository:
                     and_(
                         playhub_event_sync_state.c.state == "complete",
                         recently_active_or_ended,
-                        or_(source_still_active, post_event_final_import_due),
+                        or_(source_still_active, post_event_final_import_due, missing),
                     ),
                 ),
-                # Throttle empty results only after a known end plus a full day.
-                # Keep the configured retry interval as a floor and never delay
-                # first imports, live events, partial imports or failed attempts.
                 or_(
-                    playhub_event_sync_state.c.state != "no_results",
-                    playhub_events.c.end_datetime.is_(None),
-                    playhub_events.c.end_datetime > now - timedelta(days=1),
-                    source_still_active,
-                    playhub_event_sync_state.c.last_attempt_at.is_(None),
-                    playhub_event_sync_state.c.last_attempt_at <= now - timedelta(hours=6),
-                ),
-                (
-                    playhub_event_sync_state.c.last_attempt_at.is_(None)
-                    | (playhub_event_sync_state.c.last_attempt_at <= retry_before)
+                    state.last_attempt_at.is_(None),
+                    state.last_attempt_at <= func.least(retry_before, retry_cutoff),
                 ),
             )
             .order_by(playhub_event_sync_state.c.last_attempt_at.asc().nullsfirst(),playhub_events.c.start_datetime,playhub_events.c.event_id,)
